@@ -1,40 +1,62 @@
 name: Nix Composite
 author: ncaq
-description: Install Nix and configure caches (Cachix, niks3)
+description: Install Nix and push store paths to niks3
 
 branding:
   icon: "package"
   color: "purple"
 
 inputs:
-  extra-nix-config:
-    description: Append nix.conf settings
-    required: false
-    default: ""
-  use-daemon:
+  free-disk-space:
     description: >-
-      Use nix-daemon post-build-hook to push store paths.
-      Set to false on self-hosted runners where the daemon cannot reach the hook path
-      (e.g. containerized runners without host bind-mount configuration).
+      Free up disk space by removing pre-installed software on GitHub-hosted Ubuntu runners.
+      Enables only the high-ROI options (fast removals of large directories).
+      The slow apt-based large-packages and the risky tool-cache options are kept disabled.
+      Has no effect on self-hosted or non-Linux runners.
     required: false
     default: "true"
-  cachix-name:
-    description: Cachix cache name
-    required: false
-    default: ncaq
-  cachix-auth-token:
-    description: Cachix authentication token
+  extra-nix-config:
+    description: Append nix.conf settings
     required: false
     default: ""
   niks3-endpoint:
     description: niks3 server endpoint URL
     required: false
     default: "https://niks3-public.ncaq.net"
+  niks3-drain-timeout:
+    description: >-
+      Seconds the post step waits for the niks3 upload daemon to finish uploading.
+      Raised from the upstream default of 600 because timeouts happen on heavy builds,
+      where losing the cache costs far more than spending extra minutes on the upload.
+    required: false
+    default: "3600"
 
 runs:
   using: composite
   steps:
-    - uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31.10.6
+    # 空き容量を増やすため、
+    # Nixをインストールする前に不要なプリインストールソフトウェアを削除します。
+    # GitHubホステッドのLinuxランナーでのみ実行します。
+    # 費用対効果の観点から、
+    # 高速かつ大容量を解放できて、
+    # Nixなどによって、
+    # どうせ使わないであろうパッケージを消すオプションのみ有効化します。
+    - name: Free disk space
+      if: >-
+        inputs.free-disk-space == 'true' &&
+        runner.os == 'Linux' &&
+        runner.environment == 'github-hosted'
+      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+      with:
+        android: true
+        docker-images: false
+        dotnet: true
+        haskell: true
+        large-packages: false
+        swap-storage: false
+        tool-cache: false
+
+    - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
       with:
         # セルフホストランナーでうっかり外部からの悪意あるPRを実行許可してしまい、
         # そのまま`flake.nix`の設定を受け入れるとリスクが比較的高いため、
@@ -48,31 +70,18 @@ runs:
           ${{ runner.environment == 'github-hosted' && 'accept-flake-config = true' || '' }}
           ${{ inputs.extra-nix-config }}
 
-    - name: Setup Cachix cache
-      if: inputs.cachix-name != '' && inputs.cachix-auth-token != ''
-      uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-      with:
-        name: "${{ inputs.cachix-name }}"
-        authToken: "${{ inputs.cachix-auth-token }}"
-        # フォークからのPRはキャッシュへのプッシュをスキップ。
-        skipPush: ${{ github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name != github.repository }}
-        # デーモンモードの方が効率が良いためデフォルトで有効にします。
-        # セルフホステッドランナーでも、
-        # ホスト側でpost-build-hookのパスを到達可能にすれば動作します。
-        # ただしランナーホストの設定を変更できない特殊なCI環境では、
-        # `use-daemon: false`でstore scanモードに切り替えてください。
-        useDaemon: "${{ inputs.use-daemon }}"
-
     # OIDC認証を使うのでsecretは不要です。
     # セルフホステッドランナーで`trusted-users`に含まれない場合は、
     # `post-build-hook`ではなく`/nix/store`のスキャンによるpushに自動でフォールバックします。
-    # `use-daemon`入力でのデーモンモード明示制御は、
-    # `Mic92/niks3-action`に対応するinputが追加されたら反映する予定です。
     - name: Setup niks3 cache
-      uses: Mic92/niks3-action@bc010bf9dbc79ec59de6c79b1e7a167977d3978b # v1.0.0
+      uses: Mic92/niks3-action@12d3e320b2a99b7938f9634bd337cd9fec104609 # v1.1.0
       with:
         server-url: "${{ inputs.niks3-endpoint }}"
         # フォークからのPRはキャッシュへのプッシュをスキップ。
         skip-push: ${{ github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name != github.repository }}
+        # アップロードが終わらないうちにデーモンを殺すとキャッシュが欠落します。
+        # 重いビルドほどアップロード量が多くてタイムアウトしやすく、
+        # そしてそういうビルドほどキャッシュが欠落した時の再ビルドコストが高いため、
+        # 上流のデフォルトより大幅に長く待ちます。
+        drain-timeout: "${{ inputs.niks3-drain-timeout }}"

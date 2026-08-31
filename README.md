@@ -3,12 +3,16 @@
 GitHub Composite Action for Nix setup with cache integration.
 
 Install Nix by [install-nix-action](https://github.com/cachix/install-nix-action)
-and cache configure:
+and push store paths to [niks3](https://github.com/Mic92/niks3)
+via [niks3-action](https://github.com/Mic92/niks3-action).
 
-- [cachix](https://github.com/cachix/cachix)
-  by [cachix-action](https://github.com/cachix/cachix-action)
-- [niks3](https://github.com/Mic92/niks3)
-  by [niks3-action](https://github.com/Mic92/niks3-action)
+Read-only substituters such as Cachix are not configured by this action.
+List them in `flake.nix` under `nixConfig.extra-substituters` and
+`nixConfig.extra-trusted-public-keys`, and they will be picked up by the
+Nix daemon thanks to `accept-flake-config = true` on GitHub-hosted runners.
+Writes are concentrated on niks3 because pushing the same store paths to
+multiple caches wastes bandwidth and risks the Nix daemon racing on the
+same artifacts.
 
 ## Usage
 
@@ -39,51 +43,67 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: ncaq/nix-composite-action@v1
-        with:
-          cachix-auth-token: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+      - uses: ncaq/nix-composite-action@v3
       - run: nix flake check
 ```
 
 ## Inputs
 
-| Name                | Description                 | Required | Default                         |
-| ------------------- | --------------------------- | -------- | ------------------------------- |
-| `extra-nix-config`  | Append nix.conf settings    | No       | `""`                            |
-| `use-daemon`        | Use post-build-hook         | No       | `true`                          |
-| `cachix-name`       | Cachix cache name           | No       | `ncaq`                          |
-| `cachix-auth-token` | Cachix authentication token | No       | `""`                            |
-| `niks3-endpoint`    | niks3 server endpoint URL   | No       | `https://niks3-public.ncaq.net` |
+| Name                  | Description                                    | Required | Default                         |
+| --------------------- | ---------------------------------------------- | -------- | ------------------------------- |
+| `free-disk-space`     | Free disk space on GitHub-hosted Linux only    | No       | `true`                          |
+| `extra-nix-config`    | Append nix.conf settings                       | No       | `""`                            |
+| `niks3-endpoint`      | niks3 server endpoint URL                      | No       | `https://niks3-public.ncaq.net` |
+| `niks3-drain-timeout` | Seconds to wait for the upload daemon to drain | No       | `3600`                          |
 
 ## Behavior
+
+### Free disk space
+
+On GitHub-hosted Ubuntu runners,
+[jlumbroso/free-disk-space](https://github.com/jlumbroso/free-disk-space)
+removes pre-installed software
+before Nix installs to enlarge the root partition where `/nix/store` lives.
+
+Only the fast removals of large directories (Android SDK, .NET, Haskell) are enabled by default.
+
+- `docker-images`
+- `large-packages`
+- `swap-storage`
+- `tool-cache`
+
+are kept disabled.
+
+Set `free-disk-space: false` to skip this step.
+
+The step is a no-op on self-hosted or non-Linux runners.
 
 ### Nix installation
 
 Uses [cachix/install-nix-action](https://github.com/cachix/install-nix-action) to install Nix.
 On GitHub-hosted runners, `accept-flake-config = true` is automatically
 set so that `flake.nix` cache configurations are respected.
-
-### Daemon mode
-
-Both cache pushes default to nix-daemon `post-build-hook` mode for efficiency.
-On self-hosted runners where the daemon cannot reach the hook path
-(e.g. containerized runners whose `${RUNNER_TEMP}` is not visible to the host daemon),
-set `use-daemon: false` to fall back to store scan mode.
-`use-daemon` currently controls Cachix only;
-niks3 falls back to store scan automatically when `trusted-users` excludes the runner,
-and explicit control will be wired up once `Mic92/niks3-action` exposes the option.
-
-### Cachix
-
-Configured via [cachix/cachix-action](https://github.com/cachix/cachix-action).
-Requires both `cachix-name` and `cachix-auth-token` to be set.
-Cache push is automatically skipped for pull requests from forks.
+Read-only substituters such as Cachix should be declared in `flake.nix`
+under `nixConfig.extra-substituters` instead of being configured by this action,
+which avoids the cachix-action daemon racing with niks3 over post-build-hook pushes.
 
 ### niks3
 
 Configured via [Mic92/niks3-action](https://github.com/Mic92/niks3-action)
 with OIDC authentication.
+This is the only writable cache.
+On self-hosted runners where the daemon cannot reach the hook path,
+niks3 falls back to store scan automatically
+when `trusted-users` excludes the runner.
 Cache push is automatically skipped for pull requests from forks.
+
+The post step waits for the upload daemon to drain before the job ends.
+niks3-action defaults to 600 seconds and kills the daemon after that,
+which silently drops every store path still queued.
+Heavy builds produce the most upload work and are therefore the most likely to hit the limit,
+yet they are also the ones whose cache is most expensive to lose,
+so `niks3-drain-timeout` raises the wait to 3600 seconds.
+Lower it if a stuck upload blocking the job for an hour is worse for you than losing the cache.
 
 ## License
 
