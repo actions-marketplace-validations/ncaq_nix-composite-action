@@ -11,8 +11,16 @@ inputs:
     description: >-
       Free up disk space by removing pre-installed software on GitHub-hosted Ubuntu runners.
       Enables only the high-ROI options (fast removals of large directories).
-      The slow apt-based large-packages and the risky tool-cache options are kept disabled.
+      The slow apt-based large-packages and the risky preinstalled-runtimes options are kept disabled.
       Has no effect on self-hosted or non-Linux runners.
+      Disabled by default because it adds a significant fixed time to every job
+      while only a few workflows actually run out of disk space.
+    required: false
+    default: "false"
+  show-runner-info:
+    description: >-
+      Show the runner's hardware and OS information by fastfetch
+      in the log and the job summary.
     required: false
     default: "true"
   extra-nix-config:
@@ -20,9 +28,12 @@ inputs:
     required: false
     default: ""
   niks3-endpoint:
-    description: niks3 server endpoint URL
+    description: >-
+      niks3 server endpoint URL.
+      Defaults to `https://niks3-private.ncaq.net` in private repositories
+      and `https://niks3-public.ncaq.net` otherwise.
     required: false
-    default: "https://niks3-public.ncaq.net"
+    default: ""
   niks3-drain-timeout:
     description: >-
       Seconds the post step waits for the niks3 upload daemon to finish uploading.
@@ -31,12 +42,30 @@ inputs:
     required: false
     default: "3600"
 
+outputs:
+  niks3-token-file:
+    description: >-
+      Path of a file kept with a fresh OIDC token for `niks3 push`.
+      It is written only when niks3-action cannot push through the post-build-hook,
+      which is when the nix-daemon does not trust the runner user
+      or niks3-action does not take the runner user as trusted.
+      niks3-action takes the runner user as trusted
+      when the user can write to `/nix/store` directly,
+      or when `trusted-users` lists the user name or `*`.
+      This action does not push then, and the job has to push what it built.
+      The same path is exported as `NIKS3_AUTH_TOKEN_FILE` together with `NIKS3_SERVER_URL`.
+      Empty when builds are pushed through the post-build-hook, or when the job cannot push.
+    value: ${{ steps.niks3-token.outputs.token-file }}
+
 runs:
   using: composite
   steps:
     # 空き容量を増やすため、
     # Nixをインストールする前に不要なプリインストールソフトウェアを削除します。
     # GitHubホステッドのLinuxランナーでのみ実行します。
+    # 空き容量が足りなくなるワークフローはごく一部なのに、
+    # 全てのジョブにかなりの固定時間がかかるため、
+    # デフォルトでは無効にして必要なリポジトリでだけ有効にします。
     # 費用対効果の観点から、
     # 高速かつ大容量を解放できて、
     # Nixなどによって、
@@ -46,17 +75,17 @@ runs:
         inputs.free-disk-space == 'true' &&
         runner.os == 'Linux' &&
         runner.environment == 'github-hosted'
-      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         android: true
         docker-images: false
         dotnet: true
         haskell: true
         large-packages: false
+        preinstalled-runtimes: false
         swap-storage: false
-        tool-cache: false
 
-    - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       with:
         # セルフホストランナーでうっかり外部からの悪意あるPRを実行許可してしまい、
         # そのまま`flake.nix`の設定を受け入れるとリスクが比較的高いため、
@@ -70,16 +99,145 @@ runs:
           ${{ runner.environment == 'github-hosted' && 'accept-flake-config = true' || '' }}
           ${{ inputs.extra-nix-config }}
 
-    # OIDC認証を使うのでsecretは不要です。
-    # セルフホステッドランナーで`trusted-users`に含まれない場合は、
-    # `post-build-hook`ではなく`/nix/store`のスキャンによるpushに自動でフォールバックします。
-    - name: Setup niks3 cache
-      uses: Mic92/niks3-action@12d3e320b2a99b7938f9634bd337cd9fec104609 # v1.1.0
+    # ホステッドランナーはAzureだけでなくAWSからも調達されるようになり、
+    # 同じラベルでもCPUなどのハードウェアがジョブごとに変わりうるため、
+    # 実行時間の比較や不具合の調査の手がかりとしてランナーの情報を表示します。
+    # 設定ファイルでロゴと色を無効にしているため、
+    # webのログ表示、
+    # ダウンロードした生のログ、
+    # `gh run view --log`のどれでもエスケープシーケンスが混ざらずに読めます。
+    # 初回の取得ではNixがダウンロードするパスを数百行も表示して出力が埋もれるため、
+    # 取得はグループに折り畳んでから実行します。
+    # ジョブのサマリにも折り畳んで載せることで、
+    # ログを開かなくても確認でき、
+    # サマリを他の用途に使うワークフローの邪魔にもならないようにしています。
+    # 情報の表示に失敗してもジョブの本来の目的には影響しないため、
+    # 失敗しても続行します。
+    - name: Show runner info
+      if: inputs.show-runner-info == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        echo '::group::Fetch fastfetch'
+        nix build --no-update-lock-file --no-link "$ACTION_PATH#fastfetch"
+        echo '::endgroup::'
+        info="$(nix run --no-update-lock-file "$ACTION_PATH#fastfetch" -- --config "$ACTION_PATH/fastfetch.jsonc")"
+        printf '%s\n' "$info"
+        {
+          echo '<details><summary>Runner info</summary>'
+          echo
+          echo '```text'
+          printf '%s\n' "$info"
+          echo '```'
+          echo
+          echo '</details>'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    # niks3-actionはデフォルトではGitHubのリリースアセットからniks3を取得しますが、
+    # リリースアセットのサーバは度々ダウンするため、
+    # このアクション自身のflakeからNix経由で取得します。
+    # flakeは上流のリポジトリのniks3を、
+    # niks3-actionが前提とするバージョンに固定してビルドします。
+    # 大抵はこのflakeの`nixConfig`にあるバイナリキャッシュにヒットし、
+    # 最悪ビルドすることになってもGo製なので負荷は軽いです。
+    # セルフホストランナーでジョブ中にGCされないように、
+    # `RUNNER_TEMP`にGCルートを作成します。
+    # `$RUNNER_TEMP/niks3`はniks3-actionが作業ディレクトリとして使うため、
+    # 衝突しない名前にしています。
+    - name: Build niks3
+      id: niks3
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        out="$(nix build --no-update-lock-file --print-out-paths --out-link "$RUNNER_TEMP/nix-composite-action-niks3-gcroot" "$ACTION_PATH#niks3")"
+        echo "bin=$out/bin/niks3" >> "$GITHUB_OUTPUT"
+
+    # niks3-publicはpublicリポジトリからしかpushできないように縛っているため、
+    # privateリポジトリではprivateリポジトリ用のniks3-privateを使います。
+    # `schedule`イベントでも2022年9月からは`github.event.repository`が入ります。
+    # リポジトリの情報が無いイベントではpublic側になります。
+    - name: Resolve niks3 endpoint
+      id: niks3-endpoint
+      shell: bash
+      env:
+        ENDPOINT: >-
+          ${{ inputs.niks3-endpoint || (github.event.repository.private &&
+          'https://niks3-private.ncaq.net' || 'https://niks3-public.ncaq.net') }}
+      run: |
+        echo "Using niks3 endpoint: $ENDPOINT"
+        echo "url=$ENDPOINT" >> "$GITHUB_OUTPUT"
+
+    # niks3-privateのようにreadにも認証を要求するniks3サーバを読むために、
+    # OIDCトークンをパスワードにしたnetrcを書いて、
+    # トークンが切れる前にバックグラウンドで書き直し続けます。
+    # niks3-actionはpushにはOIDCトークンを使いますが、
+    # substituterとして読むためのnetrcは書かないためです。
+    # 認証なしで読めるサーバでは何もしません。
+    # niks3-actionがsubstituterを設定する前にnetrcを用意するため先に実行します。
+    # 401を受けたNixはそのsubstituterをしばらく使わなくなるためです。
+    # composite actionはpost stepを持てないため、
+    # 更新処理を止めるpost stepを持つJavaScript actionをこのリポジトリに置いて呼び出します。
+    - name: Setup niks3 read authentication
+      uses: $/oidc-netrc
       with:
-        server-url: "${{ inputs.niks3-endpoint }}"
+        server-url: "${{ steps.niks3-endpoint.outputs.url }}"
+
+    # niks3-actionが`post-build-hook`でpushできるかを調べます。
+    # nix-daemonは信頼したユーザから送られた`post-build-hook`しか受け入れないので、
+    # 信頼されていないランナーでは、niks3-actionはビルドのたびにpushする方式を使えません。
+    # nix-daemonが信頼していても、niks3-actionは`trusted-users`のグループの指定を見ないので、
+    # グループの指定で信頼されているランナーでは、やはりこの方式を使いません。
+    # その時は、ジョブが自分でビルドしたものを`niks3 push`でpushできるように、
+    # OIDCトークンを書いたファイルを用意して、
+    # `NIKS3_SERVER_URL`と`NIKS3_AUTH_TOKEN_FILE`で以降のステップへ知らせます。
+    # トークンは約5分で切れるので、切れる前にバックグラウンドで書き直し続けます。
+    # `post-build-hook`でpushできるランナーでは、調べた結果を出力するだけです。
+    - name: Setup niks3 explicit push authentication
+      id: niks3-token
+      uses: $/oidc-token-file
+      with:
+        server-url: "${{ steps.niks3-endpoint.outputs.url }}"
+
+    # OIDC認証を使うのでsecretは不要です。
+    #
+    # nix-daemonがランナーのユーザを信頼していない時は呼びません。
+    # その時はpushをスキップさせるので、niks3-actionに残る仕事は、
+    # substituterと公開鍵を足す設定を以降のステップの全ての`nix`へ渡すことだけです。
+    # 信頼されないクライアントは、nix-daemonが知らないsubstituterも公開鍵も足せません。
+    # 送った公開鍵は無視されて、nix-daemonへ繋ぐたびに以下の警告が出ます。
+    # 1つのジョブで数百行になり、ログが読めなくなります。
+    #
+    #   warning: ignoring the client-specified setting 'trusted-public-keys',
+    #   because it is a restricted setting and you are not a trusted user
+    #
+    # そのランナーでは、nix-daemonの側の`substituters`と`trusted-public-keys`に、
+    # substituterと公開鍵を設定しておく必要があります。
+    # substituterを`trusted-substituters`に入れるだけでは使われません。
+    # それは信頼されないクライアントが送ったsubstituterを受け入れるための設定で、
+    # niks3-actionを呼ばなければ、送るクライアントが居ないためです。
+    # nix-daemonが信頼しているかを答えなかった時は、これまで通り呼びます。
+    - name: Setup niks3 cache
+      if: steps.niks3-token.outputs.daemon-trusted != 'false'
+      uses: Mic92/niks3-action@6eb1248f040c37bebec898f7939f1b66532e012c # v1.13.0
+      with:
+        server-url: "${{ steps.niks3-endpoint.outputs.url }}"
+        niks3-bin: "${{ steps.niks3.outputs.bin }}"
         # フォークからのPRはキャッシュへのプッシュをスキップ。
-        skip-push: ${{ github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name != github.repository }}
+        #
+        # nix-daemonは信頼しているのに`post-build-hook`でpushできない時もスキップします。
+        # nix-daemonがグループの指定で信頼している時などです。
+        # その時のniks3-actionは、ジョブの前後で`/nix/store`を見比べて増えたパスを全てpushします。
+        # ストアをホストや他のランナーと共有しているセルフホステッドランナーでは、
+        # ジョブと無関係に増えたパスまでpushしてしまいます。
+        # 何をpushするかを知っているのはジョブなので、上のステップが用意したトークンでジョブにpushさせます。
+        # niks3-actionが信頼されていると見ていて、nix-daemonが信頼しているかを答えなかった時だけは、
+        # スキップせずにniks3-actionの判断に任せます。
+        skip-push: ${{ (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name != github.repository) ||
+          steps.niks3-token.outputs.hook-usable == 'false' }}
         # アップロードが終わらないうちにデーモンを殺すとキャッシュが欠落します。
         # 重いビルドほどアップロード量が多くてタイムアウトしやすく、
         # そしてそういうビルドほどキャッシュが欠落した時の再ビルドコストが高いため、
